@@ -2,6 +2,6 @@
 homeassistant==2026.9.4
 pytest-homeassistant-custom-component==0.13.367
 # Match the Bluetooth manifest for this Home Assistant version.
-habluetooth==6.26.11
+habluetooth==9.0.0
 pytest-cov>=4.1
 mypy==2.5.0
