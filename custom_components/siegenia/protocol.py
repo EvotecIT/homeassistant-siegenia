@@ -7,6 +7,15 @@ from typing import Any, Literal
 from .const import STATE_CLOSED_WO_LOCK, STATE_TO_LOWER
 
 
+def _canonical_state(value: str) -> str:
+    return STATE_CLOSED_WO_LOCK if value == "CLOSED_NOT_LOCKED" else value
+
+
+def has_recognized_state(states: dict[str, str]) -> bool:
+    """Only a recognized device state proves protocol recovery."""
+    return any(value in STATE_TO_LOWER for value in states.values())
+
+
 class ProtocolHealth:
     """Keep only fixed diagnostic codes, never a timeline of door movements."""
 
@@ -53,7 +62,11 @@ class ProtocolHealth:
                     valid[key] = value
                 else:
                     self.record("invalid_sash", source)
-            if isinstance(single, str) and "0" in valid and single != valid["0"]:
+            if (
+                isinstance(single, str)
+                and "0" in valid
+                and _canonical_state(single) != _canonical_state(valid["0"])
+            ):
                 self.record("conflicting_state", source)
         elif isinstance(single, str) and single:
             self.counts["single"] += 1
@@ -64,12 +77,12 @@ class ProtocolHealth:
             self.record("missing_state", source)
 
         for sash, value in valid.items():
-            if value == "CLOSED_NOT_LOCKED":
-                valid[sash] = STATE_CLOSED_WO_LOCK
+            valid[sash] = _canonical_state(value)
+            if valid[sash] != value:
                 self.counts["closed_not_locked"] += 1
             elif value not in STATE_TO_LOWER:
                 self.record("unknown_state", source)
-        recognized = any(value in STATE_TO_LOWER for value in valid.values())
+        recognized = has_recognized_state(valid)
         if recognized:
             self.bad_polls = 0
         if source == "poll":
@@ -78,6 +91,8 @@ class ProtocolHealth:
                 self.bad_polls += 1
         result = dict(data)
         result.pop("states", None)
+        if not valid or not isinstance(single, str) or not single:
+            result.pop("state", None)
         if valid:
             result["states"] = valid
             self.counts[f"{source}_state_updates"] += 1

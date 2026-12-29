@@ -50,6 +50,7 @@ async def test_transient_alias_and_bad_push_survive_in_safe_diagnostics(
         }
     )
     assert coordinator.data["data"]["states"] == {"0": "private-value", "1": "CLOSED"}
+    assert not coordinator.last_update_success
     coordinator.device_info = {"data": ["private-value"]}
     before = coordinator.client.get_device_params.call_count
     report = await async_get_config_entry_diagnostics(hass, setup_integration)
@@ -60,6 +61,10 @@ async def test_transient_alias_and_bad_push_survive_in_safe_diagnostics(
     assert report["communication"]["push_active"]
     assert report["environment"]["integration_version"]
     assert report["diagnostic_schema_version"] == 1
+
+    push({"command": "deviceParams", "data": {"states": {"0": "OPEN"}}})
+    assert coordinator.last_update_success
+    assert coordinator.data["data"]["states"] == {"0": "OPEN"}
 
 
 async def test_repair_requires_repeated_bad_polls_and_clears_on_recovery(
@@ -115,3 +120,42 @@ async def test_diagnostics_before_initial_setup(hass):
         "last_update_success": None,
     }
     assert "private-host" not in str(report)
+
+
+async def test_only_recognized_push_clears_existing_repair(hass, setup_integration):
+    from homeassistant.helpers import issue_registry as ir
+
+    issue = f"unsupported_state_{setup_integration.entry_id}"
+    registry = ir.async_get(hass)
+    ir.async_create_issue(
+        hass,
+        "siegenia",
+        issue,
+        is_fixable=False,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key="unsupported_state",
+    )
+    push = setup_integration.runtime_data.client.push_cb
+    push({"command": "deviceParams", "data": {"warnings": []}})
+    assert registry.async_get_issue("siegenia", issue)
+    push({"command": "deviceParams", "data": {"state": "UNSUPPORTED"}})
+    assert registry.async_get_issue("siegenia", issue)
+    push({"command": "deviceParams", "data": {"state": "CLOSED_NOT_LOCKED"}})
+    assert registry.async_get_issue("siegenia", issue) is None
+
+
+async def test_only_distinct_states_count_as_conflicts(hass, setup_integration):
+    push = setup_integration.runtime_data.client.push_cb
+    for scalar, mapped in (
+        ("CLOSED_NOT_LOCKED", "CLOSED_WO_LOCK"),
+        ("CLOSED_WO_LOCK", "CLOSED_NOT_LOCKED"),
+        ("CLOSED", "OPEN"),
+    ):
+        push(
+            {
+                "command": "deviceParams",
+                "data": {"state": scalar, "states": {"0": mapped}},
+            }
+        )
+    report = await async_get_config_entry_diagnostics(hass, setup_integration)
+    assert report["protocol"]["counts"]["conflicting_state"] == 1

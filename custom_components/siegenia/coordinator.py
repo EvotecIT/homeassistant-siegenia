@@ -16,7 +16,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .protocol import ProtocolHealth
+from .protocol import ProtocolHealth, has_recognized_state
 from .api import AuthenticationError, SiegeniaClient, SiegeniaError
 from .const import (
     CONF_AUTO_DISCOVER,
@@ -781,24 +781,34 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _handle_push_update(self, msg: dict[str, Any]) -> None:
         if self._stopping:
             return
-        raw = msg.get("data")
         msg = self.protocol.normalize(msg, "push")
-        if not isinstance(raw, dict) or not raw:
+        update = msg["data"]
+        if not update:
             return
-        if "states" not in msg["data"] and ("states" in raw or "state" in raw):
-            return
-        if self.protocol.bad_polls == 0:
+        states_map = update.get("states", {})
+        recognized = has_recognized_state(states_map)
+        if recognized:
             self._check_protocol_issue()
-        # Mark push as active; slow down poller while push is flowing
-        self._last_push_monotonic = time.monotonic()
-        # Prefer motion interval if moving; else push interval
-        states_map = (msg.get("data") or {}).get("states", {})
+
+        # Keep motion polling for sashes omitted from this partial update.
+        # Only the incoming sashes should drive manual-operation events below.
+        cached = self.data or {}
+        data = dict(cached.get("data") or {})
+        if recognized and not self.last_update_success:
+            # A partial recovery cannot validate other sashes from before the outage.
+            data.pop("states", None)
+        states = {**(data.get("states") or {}), **states_map}
+        if states_map:
+            data.pop("state", None)
+        data.update(update)
+        if states:
+            data["states"] = states
+        merged = {**(cached or msg), "data": data}
         self._maybe_log_states(msg, source="push")
-        moving = any(v == "MOVING" for v in states_map.values())
-        if moving:
-            self.update_interval = self._motion_interval
-        else:
-            self.update_interval = self._push_interval
+        self._last_push_monotonic = time.monotonic()
+        self.update_interval = (
+            self._motion_interval if "MOVING" in states.values() else self._push_interval
+        )
 
         # schedule revert after idle timeout
         if self._revert_handle is not None:
@@ -816,25 +826,11 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._revert_handle = async_call_later(self.hass, self._push_idle_timeout, _revert)
 
         self._revert_handle = async_call_later(self.hass, self._push_idle_timeout, _revert)
-        # Merge push payload into last known params to avoid losing keys (e.g., timer)
-        merged = self.data or {}
-        try:
-            if not merged:
-                merged = msg
-            else:
-                md = dict(merged)
-                nd = dict(msg)
-                mdata = dict(md.get("data") or {})
-                ndata = dict(nd.get("data") or {})
-                if "states" in ndata:
-                    ndata["states"] = {**(mdata.get("states") or {}), **ndata["states"]}
-                    mdata.pop("state", None)
-                mdata.update(ndata)
-                md["data"] = mdata
-                merged = md
-        except Exception:
-            merged = msg
-        self.async_set_updated_data(merged)
+        if recognized or self.last_update_success:
+            self.async_set_updated_data(merged)
+        else:
+            # Cache metadata without making a stale door reading available.
+            self.data = merged
         # Track last stable states
         try:
             for k, v in states_map.items():

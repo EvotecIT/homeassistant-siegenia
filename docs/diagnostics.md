@@ -28,5 +28,7 @@ report after reproducing the symptom and before reloading the entry.
 The coordinator counts raw response formats before merging push updates.
 A populated sash map wins over a simultaneous scalar. A single state maps
 to sash 0. Unknown strings remain unknown and only their count and a generic
-marker are shared. A partial push preserves other sashes. The 25 event groups
+marker are shared. A partial push preserves other sashes while the coordinator is healthy.
+After a failed update only a recognized state restores availability. Sashes
+omitted from that recovery stay unknown until a fresh reading arrives. The 25 event groups
 cover protocol and polling anomalies. Counts reset on entry reload.
