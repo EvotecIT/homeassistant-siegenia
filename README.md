@@ -123,3 +123,17 @@ For a native app connected to the same Home Assistant setup:
   on iPhone, iPad, Apple Watch, and Mac.
 
 Neither app is required to use this project.
+
+
+### Troubleshooting device states
+
+Download diagnostics from the Siegenia integration entry after reproducing the
+problem. Include your model, firmware, expected state and whether a physical
+operation and a Home Assistant command behave differently. Review the report
+before sharing it.
+
+The report uses cached data. It counts single and per-sash responses, GENIUS B
+aliases, unrecognized values and polling or push updates since setup. The most
+recent 25 diagnostic event groups stay in memory. They omit raw payloads,
+movement timestamps and unknown state text. Three polls without a recognizable
+state raise a Repair. A recognized update clears it.

@@ -10,6 +10,7 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.typing import ConfigType
 
@@ -206,3 +207,4 @@ async def _async_migrate_devices(hass: HomeAssistant, entry: SiegeniaConfigEntry
 async def async_remove_entry(hass: HomeAssistant, entry: SiegeniaConfigEntry) -> None:
     """Remove the deleted controller's connection warning."""
     async_clear_connection_issue(hass, entry.entry_id)
+    ir.async_delete_issue(hass, DOMAIN, f"unsupported_state_{entry.entry_id}")

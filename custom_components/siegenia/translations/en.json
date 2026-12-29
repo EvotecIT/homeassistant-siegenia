@@ -39,6 +39,10 @@
     }
   },
   "issues": {
+    "unsupported_state": {
+      "title": "Siegenia cannot interpret device states",
+      "description": "The controller responded repeatedly without a recognized state. Download diagnostics from the integration page and include the device model and firmware in a support request."
+    },
     "cannot_connect": {
       "title": "Siegenia cannot connect",
       "description": "The Siegenia controller at {host} is unreachable. Update the host/IP in options or call siegenia.set_connection."

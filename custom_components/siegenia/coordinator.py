@@ -16,6 +16,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from .protocol import ProtocolHealth
 from .api import AuthenticationError, SiegeniaClient, SiegeniaError
 from .const import (
     CONF_AUTO_DISCOVER,
@@ -40,7 +41,6 @@ from .const import (
     REDISCOVER_MAX_HOSTS,
     REDISCOVER_MAX_PER_SUBNET,
     REDISCOVER_MAX_SUBNETS,
-    STATE_CLOSED_WO_LOCK,
     is_opening_command,
 )
 
@@ -52,21 +52,6 @@ def async_clear_connection_issue(hass: HomeAssistant, entry_id: str) -> None:
     legacy = ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_UNREACHABLE)
     if legacy is not None and legacy.data == {"entry_id": entry_id}:
         ir.async_delete_issue(hass, DOMAIN, ISSUE_UNREACHABLE)
-
-
-# GENIUS B name -> name used by the integration
-_STATE_ALIASES = {"CLOSED_NOT_LOCKED": STATE_CLOSED_WO_LOCK}
-
-
-def _normalize_states(payload: dict[str, Any]) -> dict[str, Any]:
-    """Map the single `state` reported by GENIUS B to the per-sash `states`."""
-    data = (payload or {}).get("data")
-    if not isinstance(data, dict) or data.get("states"):
-        return payload
-    state = data.get("state")
-    if not isinstance(state, str) or not state:
-        return payload
-    return {**payload, "data": {**data, "states": {"0": _STATE_ALIASES.get(state, state)}}}
 
 
 class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -116,6 +101,7 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             logger=self.logger.debug,
             verify_ssl=self.verify_ssl,
         )
+        self.protocol = ProtocolHealth()
         self._stopping = False
         self._connection_task: asyncio.Task[None] | None = None
         self._rediscovery_task: asyncio.Task[str | None] | None = None
@@ -447,6 +433,8 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._stopping:
             raise asyncio.CancelledError
 
+        self.protocol.counts["connections"] += 1
+
     async def async_shutdown(self) -> None:
         """Stop coordinator refreshes, connections, and rediscovery."""
         self._stopping = True
@@ -506,6 +494,7 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._last_rediscovery and (now - self._last_rediscovery) < self._rediscovery_backoff:
             return False
 
+        self.protocol.counts["rediscovery_attempts"] += 1
         self._last_rediscovery = now
         try:
             new_host = await self._async_rediscover_host()
@@ -739,12 +728,23 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception as exc:  # noqa: BLE001
             self.logger.debug("Failed to get device info during setup: %s", exc)
 
+    def _check_protocol_issue(self) -> None:
+        issue = f"unsupported_state_{self.entry.entry_id}"
+        if self.protocol.bad_polls == 3:
+            ir.async_create_issue(
+                self.hass, DOMAIN, issue, is_fixable=False,
+                severity=ir.IssueSeverity.WARNING, translation_key="unsupported_state",
+            )
+        elif not self.protocol.bad_polls and ir.async_get(self.hass).async_get_issue(DOMAIN, issue):
+            ir.async_delete_issue(self.hass, DOMAIN, issue)
+
     async def _async_update_data(self) -> dict[str, Any]:
         attempts = 0
         while attempts < 2:
             try:
                 await self._ensure_connected()
-                params = _normalize_states(await self.client.get_device_params())
+                params = self.protocol.normalize(await self.client.get_device_params(), "poll")
+                self._check_protocol_issue()
                 self._adjust_interval(params)
                 self._maybe_log_states(params, source="poll")
                 # Check warnings on polled data too
@@ -758,6 +758,9 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             self._last_stable_state_by_sash[int(k)] = v
                 except Exception:
                     pass
+                if self.protocol.failed_polls:
+                    self.protocol.record("recovered", "poll")
+                    self.protocol.failed_polls = 0
                 return params
             except ConfigEntryAuthFailed:
                 raise
@@ -768,6 +771,8 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if recovered:
                     attempts += 1
                     continue
+                self.protocol.failed_polls += 1
+                self.protocol.record("failed", "poll")
                 await self._raise_issue()
                 raise UpdateFailed(err) from err
         # Should not reach here
@@ -776,7 +781,14 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _handle_push_update(self, msg: dict[str, Any]) -> None:
         if self._stopping:
             return
-        msg = _normalize_states(msg)
+        raw = msg.get("data")
+        msg = self.protocol.normalize(msg, "push")
+        if not isinstance(raw, dict) or not raw:
+            return
+        if "states" not in msg["data"] and ("states" in raw or "state" in raw):
+            return
+        if self.protocol.bad_polls == 0:
+            self._check_protocol_issue()
         # Mark push as active; slow down poller while push is flowing
         self._last_push_monotonic = time.monotonic()
         # Prefer motion interval if moving; else push interval
@@ -814,6 +826,9 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 nd = dict(msg)
                 mdata = dict(md.get("data") or {})
                 ndata = dict(nd.get("data") or {})
+                if "states" in ndata:
+                    ndata["states"] = {**(mdata.get("states") or {}), **ndata["states"]}
+                    mdata.pop("state", None)
                 mdata.update(ndata)
                 md["data"] = mdata
                 merged = md
