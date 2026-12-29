@@ -743,25 +743,8 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         while attempts < 2:
             try:
                 await self._ensure_connected()
-                params = self.protocol.normalize(await self.client.get_device_params(), "poll")
-                self._check_protocol_issue()
-                self._adjust_interval(params)
-                self._maybe_log_states(params, source="poll")
-                # Check warnings on polled data too
-                self._handle_warnings(params)
-                await self._clear_issue()
-                # Track last stable states per sash for UX when MOVING without a recent command
-                try:
-                    states = ((params or {}).get("data") or {}).get("states") or {}
-                    for k, v in states.items():
-                        if v and v != "MOVING":
-                            self._last_stable_state_by_sash[int(k)] = v
-                except Exception:
-                    pass
-                if self.protocol.failed_polls:
-                    self.protocol.record("recovered", "poll")
-                    self.protocol.failed_polls = 0
-                return params
+                payload = await self.client.get_device_params()
+                break
             except ConfigEntryAuthFailed:
                 raise
             except AuthenticationError as err:
@@ -775,8 +758,28 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.protocol.record("failed", "poll")
                 await self._raise_issue()
                 raise UpdateFailed(err) from err
-        # Should not reach here
-        raise UpdateFailed("Failed after retry")
+        else:
+            raise UpdateFailed("Failed after retry")
+
+        # An unreadable reply is a protocol problem, not a reason to rediscover
+        # the controller. Process its warnings even while recovery is pending.
+        params = self.protocol.normalize(payload, "poll")
+        self._check_protocol_issue()
+        self._adjust_interval(params)
+        self._maybe_log_states(params, source="poll")
+        self._handle_warnings(params)
+        states = params["data"].get("states", {})
+        if not self.last_update_success and not has_recognized_state(states):
+            raise UpdateFailed("Waiting for a recognized Siegenia state")
+
+        await self._clear_issue()
+        for key, value in states.items():
+            if value != "MOVING":
+                self._last_stable_state_by_sash[int(key)] = value
+        if self.protocol.failed_polls:
+            self.protocol.record("recovered", "poll")
+            self.protocol.failed_polls = 0
+        return params
 
     def _handle_push_update(self, msg: dict[str, Any]) -> None:
         if self._stopping:

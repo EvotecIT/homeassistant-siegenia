@@ -159,3 +159,38 @@ async def test_only_distinct_states_count_as_conflicts(hass, setup_integration):
         )
     report = await async_get_config_entry_diagnostics(hass, setup_integration)
     assert report["protocol"]["counts"]["conflicting_state"] == 1
+
+
+async def test_poll_recovery_requires_recognized_state(hass, setup_integration):
+    from homeassistant.helpers import issue_registry as ir
+
+    from custom_components.siegenia.const import DOMAIN, ISSUE_UNREACHABLE
+
+    coordinator = setup_integration.runtime_data
+    registry = ir.async_get(hass)
+    connection = f"{ISSUE_UNREACHABLE}_{setup_integration.entry_id}"
+    protocol = f"unsupported_state_{setup_integration.entry_id}"
+    request = coordinator.client.get_device_params
+    request.side_effect = TimeoutError()
+    await coordinator.async_refresh()
+    assert not coordinator.last_update_success
+    assert registry.async_get_issue(DOMAIN, connection)
+
+    request.side_effect = None
+    for data in ({"warnings": []}, {"state": "UNSUPPORTED"}, {"states": {}}):
+        request.return_value = {"status": "ok", "data": data}
+        await coordinator.async_refresh()
+        assert not coordinator.last_update_success
+        assert registry.async_get_issue(DOMAIN, connection)
+    assert registry.async_get_issue(DOMAIN, protocol)
+    report = await async_get_config_entry_diagnostics(hass, setup_integration)
+    assert "recovered" not in report["protocol"]["counts"]
+
+    request.return_value = {"status": "ok", "data": {"state": "CLOSED_NOT_LOCKED"}}
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success
+    assert coordinator.data["data"]["states"] == {"0": "CLOSED_WO_LOCK"}
+    assert registry.async_get_issue(DOMAIN, connection) is None
+    assert registry.async_get_issue(DOMAIN, protocol) is None
+    report = await async_get_config_entry_diagnostics(hass, setup_integration)
+    assert report["protocol"]["counts"]["recovered"] == 1
