@@ -32,3 +32,18 @@ async def test_push_slows_poll_and_fires_event(hass, setup_integration):
     assert len(events) == 1
     assert events[0].data["warnings"] == ["Test"]
     assert events[0].data["cleared"] is False
+
+
+async def test_single_state_is_mapped_to_states(hass, setup_integration):
+    coordinator = setup_integration.runtime_data
+
+    coordinator.client.get_device_params.return_value = {
+        "status": "ok",
+        "data": {"state": "OPEN", "warnings": []},
+    }
+    await coordinator.async_refresh()
+    assert coordinator.data["data"]["states"] == {"0": "OPEN"}
+
+    for raw, expected in (("CLOSED_NOT_LOCKED", "CLOSED_WO_LOCK"), ("CLOSED", "CLOSED")):
+        coordinator.client.push_cb({"command": "getDeviceParams", "data": {"state": raw}})
+        assert coordinator.data["data"]["states"] == {"0": expected}

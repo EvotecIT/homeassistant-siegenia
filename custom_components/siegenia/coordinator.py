@@ -40,6 +40,7 @@ from .const import (
     REDISCOVER_MAX_HOSTS,
     REDISCOVER_MAX_PER_SUBNET,
     REDISCOVER_MAX_SUBNETS,
+    STATE_CLOSED_WO_LOCK,
     is_opening_command,
 )
 
@@ -51,6 +52,21 @@ def async_clear_connection_issue(hass: HomeAssistant, entry_id: str) -> None:
     legacy = ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_UNREACHABLE)
     if legacy is not None and legacy.data == {"entry_id": entry_id}:
         ir.async_delete_issue(hass, DOMAIN, ISSUE_UNREACHABLE)
+
+
+# GENIUS B name -> name used by the integration
+_STATE_ALIASES = {"CLOSED_NOT_LOCKED": STATE_CLOSED_WO_LOCK}
+
+
+def _normalize_states(payload: dict[str, Any]) -> dict[str, Any]:
+    """Map the single `state` reported by GENIUS B to the per-sash `states`."""
+    data = (payload or {}).get("data")
+    if not isinstance(data, dict) or data.get("states"):
+        return payload
+    state = data.get("state")
+    if not isinstance(state, str) or not state:
+        return payload
+    return {**payload, "data": {**data, "states": {"0": _STATE_ALIASES.get(state, state)}}}
 
 
 class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -728,7 +744,7 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         while attempts < 2:
             try:
                 await self._ensure_connected()
-                params = await self.client.get_device_params()
+                params = _normalize_states(await self.client.get_device_params())
                 self._adjust_interval(params)
                 self._maybe_log_states(params, source="poll")
                 # Check warnings on polled data too
@@ -760,6 +776,7 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _handle_push_update(self, msg: dict[str, Any]) -> None:
         if self._stopping:
             return
+        msg = _normalize_states(msg)
         # Mark push as active; slow down poller while push is flowing
         self._last_push_monotonic = time.monotonic()
         # Prefer motion interval if moving; else push interval
