@@ -559,10 +559,18 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             self._issue_set = True
 
+    @callback
+    def _clear_connection_health(self, source: str | None = None) -> None:
+        """Clear the warning and record recovery before notifying listeners."""
+        async_clear_connection_issue(self.hass, self.entry.entry_id)
+        self._issue_set = False
+        if source is not None and self.protocol.failed_polls:
+            self.protocol.record("recovered", source)
+            self.protocol.failed_polls = 0
+
     async def _clear_issue(self) -> None:
         async with self._issue_lock:
-            async_clear_connection_issue(self.hass, self.entry.entry_id)
-            self._issue_set = False
+            self._clear_connection_health()
 
     async def _rediscover_host(self) -> str | None:
         """Scan the previous subnet for the device.
@@ -772,13 +780,10 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not self.last_update_success and not has_recognized_state(states):
             raise UpdateFailed("Waiting for a recognized Siegenia state")
 
-        await self._clear_issue()
+        self._clear_connection_health("poll")
         for key, value in states.items():
             if value != "MOVING":
                 self._last_stable_state_by_sash[int(key)] = value
-        if self.protocol.failed_polls:
-            self.protocol.record("recovered", "poll")
-            self.protocol.failed_polls = 0
         return params
 
     def _handle_push_update(self, msg: dict[str, Any]) -> None:
@@ -798,6 +803,7 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         cached = self.data or {}
         data = dict(cached.get("data") or {})
         if recognized and not self.last_update_success:
+            self._clear_connection_health("push")
             # A partial recovery cannot validate other sashes from before the outage.
             data.pop("states", None)
         states = {**(data.get("states") or {}), **states_map}

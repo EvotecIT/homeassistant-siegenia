@@ -1,5 +1,7 @@
 from copy import deepcopy
 
+import pytest
+
 from custom_components.siegenia.diagnostics import async_get_config_entry_diagnostics
 
 
@@ -161,7 +163,10 @@ async def test_only_distinct_states_count_as_conflicts(hass, setup_integration):
     assert report["protocol"]["counts"]["conflicting_state"] == 1
 
 
-async def test_poll_recovery_requires_recognized_state(hass, setup_integration):
+@pytest.mark.parametrize("source", ["poll", "push"])
+async def test_connection_recovery_requires_recognized_state(
+    hass, setup_integration, source
+):
     from homeassistant.helpers import issue_registry as ir
 
     from custom_components.siegenia.const import DOMAIN, ISSUE_UNREACHABLE
@@ -186,11 +191,29 @@ async def test_poll_recovery_requires_recognized_state(hass, setup_integration):
     report = await async_get_config_entry_diagnostics(hass, setup_integration)
     assert "recovered" not in report["protocol"]["counts"]
 
-    request.return_value = {"status": "ok", "data": {"state": "CLOSED_NOT_LOCKED"}}
-    await coordinator.async_refresh()
+    if source == "push":
+        push = coordinator.client.push_cb
+        for data in ({"warnings": []}, {"state": "UNSUPPORTED"}):
+            push({"command": "deviceParams", "data": data})
+            assert not coordinator.last_update_success
+            assert registry.async_get_issue(DOMAIN, connection)
+        push({"command": "deviceParams", "data": {"state": "CLOSED_NOT_LOCKED"}})
+    else:
+        request.return_value = {"status": "ok", "data": {"state": "CLOSED_NOT_LOCKED"}}
+        await coordinator.async_refresh()
     assert coordinator.last_update_success
     assert coordinator.data["data"]["states"] == {"0": "CLOSED_WO_LOCK"}
     assert registry.async_get_issue(DOMAIN, connection) is None
     assert registry.async_get_issue(DOMAIN, protocol) is None
     report = await async_get_config_entry_diagnostics(hass, setup_integration)
     assert report["protocol"]["counts"]["recovered"] == 1
+    assert report["communication"]["consecutive_failed_polls"] == 0
+    assert report["recent_events"][-1] == {
+        "code": "recovered",
+        "source": source,
+        "count": 1,
+    }
+
+    request.side_effect = TimeoutError()
+    await coordinator.async_refresh()
+    assert registry.async_get_issue(DOMAIN, connection)
