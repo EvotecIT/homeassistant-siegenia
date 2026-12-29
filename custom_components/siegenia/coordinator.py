@@ -16,6 +16,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from .protocol import ProtocolHealth, has_recognized_state
 from .api import AuthenticationError, SiegeniaClient, SiegeniaError
 from .const import (
     CONF_AUTO_DISCOVER,
@@ -40,7 +41,6 @@ from .const import (
     REDISCOVER_MAX_HOSTS,
     REDISCOVER_MAX_PER_SUBNET,
     REDISCOVER_MAX_SUBNETS,
-    STATE_CLOSED_WO_LOCK,
     is_opening_command,
 )
 
@@ -52,21 +52,6 @@ def async_clear_connection_issue(hass: HomeAssistant, entry_id: str) -> None:
     legacy = ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_UNREACHABLE)
     if legacy is not None and legacy.data == {"entry_id": entry_id}:
         ir.async_delete_issue(hass, DOMAIN, ISSUE_UNREACHABLE)
-
-
-# GENIUS B name -> name used by the integration
-_STATE_ALIASES = {"CLOSED_NOT_LOCKED": STATE_CLOSED_WO_LOCK}
-
-
-def _normalize_states(payload: dict[str, Any]) -> dict[str, Any]:
-    """Map the single `state` reported by GENIUS B to the per-sash `states`."""
-    data = (payload or {}).get("data")
-    if not isinstance(data, dict) or data.get("states"):
-        return payload
-    state = data.get("state")
-    if not isinstance(state, str) or not state:
-        return payload
-    return {**payload, "data": {**data, "states": {"0": _STATE_ALIASES.get(state, state)}}}
 
 
 class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -116,6 +101,7 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             logger=self.logger.debug,
             verify_ssl=self.verify_ssl,
         )
+        self.protocol = ProtocolHealth()
         self._stopping = False
         self._connection_task: asyncio.Task[None] | None = None
         self._rediscovery_task: asyncio.Task[str | None] | None = None
@@ -447,6 +433,8 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._stopping:
             raise asyncio.CancelledError
 
+        self.protocol.counts["connections"] += 1
+
     async def async_shutdown(self) -> None:
         """Stop coordinator refreshes, connections, and rediscovery."""
         self._stopping = True
@@ -506,6 +494,7 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._last_rediscovery and (now - self._last_rediscovery) < self._rediscovery_backoff:
             return False
 
+        self.protocol.counts["rediscovery_attempts"] += 1
         self._last_rediscovery = now
         try:
             new_host = await self._async_rediscover_host()
@@ -570,10 +559,18 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             self._issue_set = True
 
+    @callback
+    def _clear_connection_health(self, source: str | None = None) -> None:
+        """Clear the warning and record recovery before notifying listeners."""
+        async_clear_connection_issue(self.hass, self.entry.entry_id)
+        self._issue_set = False
+        if source is not None and self.protocol.failed_polls:
+            self.protocol.record("recovered", source)
+            self.protocol.failed_polls = 0
+
     async def _clear_issue(self) -> None:
         async with self._issue_lock:
-            async_clear_connection_issue(self.hass, self.entry.entry_id)
-            self._issue_set = False
+            self._clear_connection_health()
 
     async def _rediscover_host(self) -> str | None:
         """Scan the previous subnet for the device.
@@ -739,26 +736,23 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception as exc:  # noqa: BLE001
             self.logger.debug("Failed to get device info during setup: %s", exc)
 
+    def _check_protocol_issue(self) -> None:
+        issue = f"unsupported_state_{self.entry.entry_id}"
+        if self.protocol.bad_polls == 3:
+            ir.async_create_issue(
+                self.hass, DOMAIN, issue, is_fixable=False,
+                severity=ir.IssueSeverity.WARNING, translation_key="unsupported_state",
+            )
+        elif not self.protocol.bad_polls and ir.async_get(self.hass).async_get_issue(DOMAIN, issue):
+            ir.async_delete_issue(self.hass, DOMAIN, issue)
+
     async def _async_update_data(self) -> dict[str, Any]:
         attempts = 0
         while attempts < 2:
             try:
                 await self._ensure_connected()
-                params = _normalize_states(await self.client.get_device_params())
-                self._adjust_interval(params)
-                self._maybe_log_states(params, source="poll")
-                # Check warnings on polled data too
-                self._handle_warnings(params)
-                await self._clear_issue()
-                # Track last stable states per sash for UX when MOVING without a recent command
-                try:
-                    states = ((params or {}).get("data") or {}).get("states") or {}
-                    for k, v in states.items():
-                        if v and v != "MOVING":
-                            self._last_stable_state_by_sash[int(k)] = v
-                except Exception:
-                    pass
-                return params
+                payload = await self.client.get_device_params()
+                break
             except ConfigEntryAuthFailed:
                 raise
             except AuthenticationError as err:
@@ -768,25 +762,62 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if recovered:
                     attempts += 1
                     continue
+                self.protocol.failed_polls += 1
+                self.protocol.record("failed", "poll")
                 await self._raise_issue()
                 raise UpdateFailed(err) from err
-        # Should not reach here
-        raise UpdateFailed("Failed after retry")
+        else:
+            raise UpdateFailed("Failed after retry")
+
+        # An unreadable reply is a protocol problem, not a reason to rediscover
+        # the controller. Process its warnings even while recovery is pending.
+        params = self.protocol.normalize(payload, "poll")
+        self._check_protocol_issue()
+        self._adjust_interval(params)
+        self._maybe_log_states(params, source="poll")
+        self._handle_warnings(params)
+        states = params["data"].get("states", {})
+        if not self.last_update_success and not has_recognized_state(states):
+            raise UpdateFailed("Waiting for a recognized Siegenia state")
+
+        self._clear_connection_health("poll")
+        for key, value in states.items():
+            if value != "MOVING":
+                self._last_stable_state_by_sash[int(key)] = value
+        return params
 
     def _handle_push_update(self, msg: dict[str, Any]) -> None:
         if self._stopping:
             return
-        msg = _normalize_states(msg)
-        # Mark push as active; slow down poller while push is flowing
-        self._last_push_monotonic = time.monotonic()
-        # Prefer motion interval if moving; else push interval
-        states_map = (msg.get("data") or {}).get("states", {})
+        msg = self.protocol.normalize(msg, "push")
+        update = msg["data"]
+        if not update:
+            return
+        states_map = update.get("states", {})
+        recognized = has_recognized_state(states_map)
+        if recognized:
+            self._check_protocol_issue()
+
+        # Keep motion polling for sashes omitted from this partial update.
+        # Only the incoming sashes should drive manual-operation events below.
+        cached = self.data or {}
+        data = dict(cached.get("data") or {})
+        if recognized and not self.last_update_success:
+            self._clear_connection_health("push")
+            # A partial recovery cannot validate other sashes from before the outage.
+            data.pop("states", None)
+        states = {**(data.get("states") or {}), **states_map}
+        if states_map:
+            data.pop("state", None)
+        data.update(update)
+        if states:
+            data["states"] = states
+        merged = {**(cached or msg), "data": data}
         self._maybe_log_states(msg, source="push")
-        moving = any(v == "MOVING" for v in states_map.values())
-        if moving:
-            self.update_interval = self._motion_interval
-        else:
-            self.update_interval = self._push_interval
+        self._last_push_monotonic = time.monotonic()
+        self.update_interval = (
+            self._motion_interval if "MOVING" in states.values() else self._push_interval
+        )
 
         # schedule revert after idle timeout
         if self._revert_handle is not None:
@@ -804,22 +835,11 @@ class SiegeniaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._revert_handle = async_call_later(self.hass, self._push_idle_timeout, _revert)
 
         self._revert_handle = async_call_later(self.hass, self._push_idle_timeout, _revert)
-        # Merge push payload into last known params to avoid losing keys (e.g., timer)
-        merged = self.data or {}
-        try:
-            if not merged:
-                merged = msg
-            else:
-                md = dict(merged)
-                nd = dict(msg)
-                mdata = dict(md.get("data") or {})
-                ndata = dict(nd.get("data") or {})
-                mdata.update(ndata)
-                md["data"] = mdata
-                merged = md
-        except Exception:
-            merged = msg
-        self.async_set_updated_data(merged)
+        if recognized or self.last_update_success:
+            self.async_set_updated_data(merged)
+        else:
+            # Cache metadata without making a stale door reading available.
+            self.data = merged
         # Track last stable states
         try:
             for k, v in states_map.items():

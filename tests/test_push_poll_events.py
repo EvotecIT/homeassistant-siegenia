@@ -47,3 +47,34 @@ async def test_single_state_is_mapped_to_states(hass, setup_integration):
     for raw, expected in (("CLOSED_NOT_LOCKED", "CLOSED_WO_LOCK"), ("CLOSED", "CLOSED")):
         coordinator.client.push_cb({"command": "getDeviceParams", "data": {"state": raw}})
         assert coordinator.data["data"]["states"] == {"0": expected}
+
+
+async def test_partial_push_keeps_motion_polling_until_last_sash_stops(setup_integration):
+    coordinator = setup_integration.runtime_data
+    push = coordinator.client.push_cb
+    push({"command": "deviceParams", "data": {"states": {"0": "MOVING", "1": "OPEN"}}})
+    motion = coordinator.update_interval
+    push({"command": "deviceParams", "data": {"states": {"1": "CLOSED"}}})
+    assert coordinator.update_interval == motion
+    push({"command": "deviceParams", "data": {"warnings": []}})
+    assert coordinator.update_interval == motion
+    push({"command": "deviceParams", "data": {"states": {"0": "CLOSED"}}})
+    assert coordinator.update_interval > motion
+
+
+async def test_invalid_states_still_deliver_warnings_and_timer(hass, setup_integration):
+    coordinator = setup_integration.runtime_data
+    events = []
+    hass.bus.async_listen_once("siegenia_warning", events.append)
+    coordinator.async_set_update_error(TimeoutError())
+    coordinator.client.push_cb({
+        "command": "deviceParams",
+        "data": {"states": {}, "state": None, "warnings": ["Test"], "timer": 3},
+    })
+    await hass.async_block_till_done()
+    assert [event.data["warnings"] for event in events] == [["Test"]]
+    data = coordinator.data["data"]
+    assert data["states"] == {"0": "CLOSED"}
+    assert data["timer"] == 3
+    assert "state" not in data
+    assert not coordinator.last_update_success
